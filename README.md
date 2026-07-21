@@ -13,6 +13,11 @@
 ---
 
 ## 🎵 Overview
+<img width="932" height="772" alt="image" src="https://github.com/user-attachments/assets/60a5ef34-2ae7-485b-93fe-3cc0c9d3b55b" />
+<img width="811" height="778" alt="image" src="https://github.com/user-attachments/assets/5b911407-0ef0-4582-a6be-4d8f6be8e3fa" />
+<img width="932" height="772" alt="image" src="https://github.com/user-attachments/assets/3643cb72-97dc-4ada-aaf6-f021d3f346eb" />
+<img width="932" height="772" alt="image" src="https://github.com/user-attachments/assets/ce27d675-36c6-45c1-af22-8f8b632d0e87" />
+
 
 **VST Deleter** is a powerful, GUI-based utility designed exclusively for macOS (Apple Silicon & Intel). Its primary goal is to safely and thoroughly track down orphaned audio plugins, their presets, caches, and leftover preference files, providing users with a clean, 1-click uninstallation or backup process.
 
