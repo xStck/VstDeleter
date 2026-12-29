@@ -58,13 +58,16 @@ public partial class MainViewModel : ViewModelBase, IDisposable
     // ── Zlokalizowane wtyczki (Discovery) ────────────────────────────────────
     public ObservableCollection<InstalledPlugin> LocalPlugins { get; } = new();
     public ObservableCollection<InstalledPlugin> FilteredLocalPlugins { get; } = new();
+    public ObservableCollection<VendorFilterOption> VendorOptions { get; } = new();
 
     // Dziennik zdarzeń diagnostycznych (Logi)
     public ObservableCollection<string> AppLogs { get; } = new();
 
     [ObservableProperty] private string _localPluginFilter = string.Empty;
+    [ObservableProperty] private VendorFilterOption? _selectedVendorOption;
 
     private bool _isBulkUpdatingLocal;
+    private bool _isRebuildingVendorOptions;
 
     public int SelectedLocalPluginsCount => LocalPlugins.Count(p => p.IsSelected);
     public bool HasSelectedLocalPlugins => SelectedLocalPluginsCount > 0;
@@ -85,15 +88,71 @@ public partial class MainViewModel : ViewModelBase, IDisposable
         ApplyLocalPluginFilter();
     }
 
+    partial void OnSelectedVendorOptionChanged(VendorFilterOption? value)
+    {
+        if (_isRebuildingVendorOptions) return;
+        ApplyLocalPluginFilter();
+    }
+
+    private void RebuildVendorOptions(string? preferredVendorKey = null)
+    {
+        _isRebuildingVendorOptions = true;
+        try
+        {
+            VendorOptions.Clear();
+
+            var allOption = new VendorFilterOption(null, LocalPlugins.Count);
+            VendorOptions.Add(allOption);
+
+            var knownVendors = LocalPlugins
+                .Where(p => !string.IsNullOrWhiteSpace(p.Vendor))
+                .GroupBy(p => p.Vendor, StringComparer.OrdinalIgnoreCase)
+                .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase);
+
+            foreach (var group in knownVendors)
+            {
+                VendorOptions.Add(new VendorFilterOption(group.First().Vendor, group.Count()));
+            }
+
+            int unknownCount = LocalPlugins.Count(p => string.IsNullOrWhiteSpace(p.Vendor));
+            if (unknownCount > 0)
+            {
+                VendorOptions.Add(new VendorFilterOption(string.Empty, unknownCount));
+            }
+
+            SelectedVendorOption = preferredVendorKey == null
+                ? allOption
+                : VendorOptions.FirstOrDefault(v =>
+                      string.Equals(v.VendorKey, preferredVendorKey, StringComparison.OrdinalIgnoreCase))
+                  ?? allOption;
+        }
+        finally
+        {
+            _isRebuildingVendorOptions = false;
+        }
+    }
+
     private void ApplyLocalPluginFilter()
     {
         string query = LocalPluginFilter.Trim();
+        var vendorFilter = SelectedVendorOption;
         FilteredLocalPlugins.Clear();
 
         foreach (var plugin in LocalPlugins)
         {
+            if (vendorFilter != null && !vendorFilter.IsAll)
+            {
+                bool matchesVendor = vendorFilter.IsUnknown
+                    ? string.IsNullOrWhiteSpace(plugin.Vendor)
+                    : string.Equals(plugin.Vendor, vendorFilter.VendorKey, StringComparison.OrdinalIgnoreCase);
+
+                if (!matchesVendor) continue;
+            }
+
             if (string.IsNullOrEmpty(query) ||
                 plugin.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                plugin.Vendor.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                plugin.VendorDisplay.Contains(query, StringComparison.OrdinalIgnoreCase) ||
                 plugin.FormatsSummary.Contains(query, StringComparison.OrdinalIgnoreCase))
             {
                 FilteredLocalPlugins.Add(plugin);
@@ -130,6 +189,7 @@ public partial class MainViewModel : ViewModelBase, IDisposable
     {
         try
         {
+            string? previousVendorKey = SelectedVendorOption?.VendorKey;
             var list = await InstalledPluginsDiscovery.DiscoverPluginsAsync();
             DetachLocalPluginHandlers();
             LocalPlugins.Clear();
@@ -139,6 +199,7 @@ public partial class MainViewModel : ViewModelBase, IDisposable
                 LocalPlugins.Add(p);
             }
 
+            RebuildVendorOptions(previousVendorKey);
             ApplyLocalPluginFilter();
             NotifyLocalSelectionChanged();
         }
@@ -146,6 +207,25 @@ public partial class MainViewModel : ViewModelBase, IDisposable
         {
             AppLogs.Insert(0, $"[{DateTime.Now:HH:mm:ss}] [LoadLocalPluginsAsync] {LanguageService.Instance["Log_FatalError"]}: {ex.Message}");
         }
+    }
+
+    [RelayCommand]
+    private void SelectVisibleLocalPlugins()
+    {
+        if (FilteredLocalPlugins.Count == 0) return;
+
+        _isBulkUpdatingLocal = true;
+        try
+        {
+            foreach (var plugin in FilteredLocalPlugins)
+                plugin.IsSelected = true;
+        }
+        finally
+        {
+            _isBulkUpdatingLocal = false;
+        }
+
+        NotifyLocalSelectionChanged();
     }
 
     [RelayCommand]
@@ -257,6 +337,12 @@ public partial class MainViewModel : ViewModelBase, IDisposable
         OnPropertyChanged(nameof(CurrentLanguageTarget));
         OnPropertyChanged(nameof(SelectedLocalPluginsSummary));
         OnPropertyChanged(nameof(ScanSelectedLocalPluginsButtonText));
+
+        foreach (var plugin in LocalPlugins)
+        {
+            plugin.RefreshTranslation();
+        }
+        RebuildVendorOptions(SelectedVendorOption?.VendorKey);
         
         foreach (var item in FoundItems)
         {
@@ -844,6 +930,7 @@ public partial class MainViewModel : ViewModelBase, IDisposable
         SelectedPlugin     = null;
         ShowSuggestions    = false;
         LocalPluginFilter  = string.Empty;
+        SelectedVendorOption = VendorOptions.FirstOrDefault();
         ClearLocalSelection();
         DetachFoundItemHandlers();
         FoundItems.Clear();
