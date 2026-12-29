@@ -603,9 +603,15 @@ public static class BackupService
         }
     }
 
-    /// <summary>Usuwa znaki niebezpieczne z nazwy folderu.</summary>
-    private static string MakeSafe(string name) =>
-        new string(name.Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray());
+    /// <summary>Usuwa znaki niebezpieczne z nazwy folderu i ogranicza jej długość.</summary>
+    private static string MakeSafe(string name)
+    {
+        string safe = new string(name.Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray()).Trim('_');
+        if (string.IsNullOrWhiteSpace(safe))
+            return "plugins";
+
+        return safe.Length > 60 ? safe[..60].TrimEnd('_') : safe;
+    }
 }
 
 public record RestoreResult(int Restored, int Errors, int Skipped, List<string> ErrorMessages);

@@ -57,18 +57,73 @@ public partial class MainViewModel : ViewModelBase, IDisposable
 
     // ── Zlokalizowane wtyczki (Discovery) ────────────────────────────────────
     public ObservableCollection<InstalledPlugin> LocalPlugins { get; } = new();
+    public ObservableCollection<InstalledPlugin> FilteredLocalPlugins { get; } = new();
 
     // Dziennik zdarzeń diagnostycznych (Logi)
     public ObservableCollection<string> AppLogs { get; } = new();
 
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(SelectedLocalPluginFormatsText))]
-    private InstalledPlugin? _selectedLocalPlugin;
+    [ObservableProperty] private string _localPluginFilter = string.Empty;
 
-    public string SelectedLocalPluginFormatsText =>
-        SelectedLocalPlugin == null 
-            ? string.Empty 
-            : LanguageService.Instance["Phase1_DetectedFormats"] + " " + string.Join(", ", SelectedLocalPlugin.Formats);
+    private bool _isBulkUpdatingLocal;
+
+    public int SelectedLocalPluginsCount => LocalPlugins.Count(p => p.IsSelected);
+    public bool HasSelectedLocalPlugins => SelectedLocalPluginsCount > 0;
+    public bool HasLocalPlugins => LocalPlugins.Count > 0;
+    public bool HasFilteredLocalPlugins => FilteredLocalPlugins.Count > 0;
+    public bool ShowLocalFilterNoMatch => HasLocalPlugins && !HasFilteredLocalPlugins;
+
+    public string SelectedLocalPluginsSummary =>
+        string.Format(LanguageService.Instance["Phase1_LocalSelectedCount"], SelectedLocalPluginsCount);
+
+    public string ScanSelectedLocalPluginsButtonText =>
+        SelectedLocalPluginsCount > 0
+            ? string.Format(LanguageService.Instance["Phase1_LocalScanSelectedBtn"], SelectedLocalPluginsCount)
+            : LanguageService.Instance["Phase1_LocalScanBtnEmpty"];
+
+    partial void OnLocalPluginFilterChanged(string value)
+    {
+        ApplyLocalPluginFilter();
+    }
+
+    private void ApplyLocalPluginFilter()
+    {
+        string query = LocalPluginFilter.Trim();
+        FilteredLocalPlugins.Clear();
+
+        foreach (var plugin in LocalPlugins)
+        {
+            if (string.IsNullOrEmpty(query) ||
+                plugin.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                plugin.FormatsSummary.Contains(query, StringComparison.OrdinalIgnoreCase))
+            {
+                FilteredLocalPlugins.Add(plugin);
+            }
+        }
+
+        OnPropertyChanged(nameof(HasLocalPlugins));
+        OnPropertyChanged(nameof(HasFilteredLocalPlugins));
+        OnPropertyChanged(nameof(ShowLocalFilterNoMatch));
+    }
+
+    private void NotifyLocalSelectionChanged()
+    {
+        OnPropertyChanged(nameof(SelectedLocalPluginsCount));
+        OnPropertyChanged(nameof(HasSelectedLocalPlugins));
+        OnPropertyChanged(nameof(SelectedLocalPluginsSummary));
+        OnPropertyChanged(nameof(ScanSelectedLocalPluginsButtonText));
+    }
+
+    private void OnLocalPluginPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (_isBulkUpdatingLocal || e.PropertyName != nameof(InstalledPlugin.IsSelected)) return;
+        NotifyLocalSelectionChanged();
+    }
+
+    private void DetachLocalPluginHandlers()
+    {
+        foreach (var plugin in LocalPlugins)
+            plugin.PropertyChanged -= OnLocalPluginPropertyChanged;
+    }
 
     [RelayCommand]
     private async Task LoadLocalPluginsAsync()
@@ -76,9 +131,16 @@ public partial class MainViewModel : ViewModelBase, IDisposable
         try
         {
             var list = await InstalledPluginsDiscovery.DiscoverPluginsAsync();
+            DetachLocalPluginHandlers();
             LocalPlugins.Clear();
             foreach (var p in list)
+            {
+                p.PropertyChanged += OnLocalPluginPropertyChanged;
                 LocalPlugins.Add(p);
+            }
+
+            ApplyLocalPluginFilter();
+            NotifyLocalSelectionChanged();
         }
         catch (Exception ex)
         {
@@ -87,13 +149,34 @@ public partial class MainViewModel : ViewModelBase, IDisposable
     }
 
     [RelayCommand]
-    private async Task ScanLocalPluginAsync()
+    private void ClearLocalSelection()
     {
-        if (SelectedLocalPlugin == null) return;
-        
-        // Bezszwowa integracja z obecnym pipeline'm skanującym
-        SearchText = SelectedLocalPlugin.Name;
-        await StartScanAsync();
+        _isBulkUpdatingLocal = true;
+        try
+        {
+            foreach (var plugin in LocalPlugins)
+                plugin.IsSelected = false;
+        }
+        finally
+        {
+            _isBulkUpdatingLocal = false;
+        }
+
+        NotifyLocalSelectionChanged();
+    }
+
+    [RelayCommand]
+    private async Task ScanSelectedLocalPluginsAsync()
+    {
+        var selectedNames = LocalPlugins
+            .Where(p => p.IsSelected)
+            .Select(p => p.Name)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (selectedNames.Count == 0) return;
+
+        await ScanPluginsAsync(selectedNames);
     }
 
     // ── Skanowanie ────────────────────────────────────────────────────────────
@@ -172,7 +255,8 @@ public partial class MainViewModel : ViewModelBase, IDisposable
     {
         LanguageService.Instance.ToggleLanguage();
         OnPropertyChanged(nameof(CurrentLanguageTarget));
-        OnPropertyChanged(nameof(SelectedLocalPluginFormatsText));
+        OnPropertyChanged(nameof(SelectedLocalPluginsSummary));
+        OnPropertyChanged(nameof(ScanSelectedLocalPluginsButtonText));
         
         foreach (var item in FoundItems)
         {
@@ -196,6 +280,7 @@ public partial class MainViewModel : ViewModelBase, IDisposable
     {
         Services.AppLogger.OnLog -= OnLogReceived;
         DetachFoundItemHandlers();
+        DetachLocalPluginHandlers();
         if (_cts != null) { try { _cts.Cancel(); _cts.Dispose(); } catch { } _cts = null; }
         GC.SuppressFinalize(this);
     }
@@ -241,16 +326,22 @@ public partial class MainViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private async Task StartScanAsync()
     {
-        string plugin = string.IsNullOrWhiteSpace(SelectedPlugin)
-            ? SearchText.Trim()
-            : SelectedPlugin;
-
+        string plugin = SearchText.Trim();
         if (string.IsNullOrWhiteSpace(plugin)) return;
 
-        SelectedPlugin  = plugin;
+        await ScanPluginsAsync(new[] { plugin });
+    }
+
+    private async Task ScanPluginsAsync(IReadOnlyList<string> plugins)
+    {
+        if (plugins.Count == 0) return;
+
+        SelectedPlugin  = FormatPluginsDisplayName(plugins);
         ShowSuggestions = false;
         Phase           = AppPhase.Scanning;
-        ScanStatus      = $"Szukam śladów: {plugin}…";
+        ScanStatus      = plugins.Count == 1
+            ? $"{LanguageService.Instance["Scan_Searching"]} {plugins[0]}…"
+            : string.Format(LanguageService.Instance["Scan_BatchProgress"], 1, plugins.Count, plugins[0]);
         DetachFoundItemHandlers();
         FoundItems.Clear();
         AppLogs.Clear();
@@ -259,31 +350,63 @@ public partial class MainViewModel : ViewModelBase, IDisposable
         _cts = new CancellationTokenSource();
 
         var currentToken = _cts.Token;
-
-        using var progress = new ThrottledProgress<string>(new Progress<string>(p =>
-            ScanStatus = $"Sprawdzam: {ShortenPath(p)}"), TimeSpan.FromMilliseconds(50));
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         try
         {
-            var items = await PluginScanner.ScanAsync(plugin, progress, currentToken);
-
-            foreach (var item in items)
+            for (int i = 0; i < plugins.Count; i++)
             {
-                item.PropertyChanged += OnFoundItemPropertyChanged;
-                FoundItems.Add(item);
+                currentToken.ThrowIfCancellationRequested();
+
+                string plugin = plugins[i];
+                int index = i + 1;
+                int total = plugins.Count;
+
+                ScanStatus = total == 1
+                    ? $"{LanguageService.Instance["Scan_Searching"]} {plugin}…"
+                    : string.Format(LanguageService.Instance["Scan_BatchProgress"], index, total, plugin);
+
+                using var progress = new ThrottledProgress<string>(new Progress<string>(p =>
+                    ScanStatus = total == 1
+                        ? $"{LanguageService.Instance["Scan_Checking"]} {ShortenPath(p)}"
+                        : string.Format(LanguageService.Instance["Scan_BatchChecking"], index, total, plugin, ShortenPath(p))),
+                    TimeSpan.FromMilliseconds(50));
+
+                List<FoundItem> items;
+                try
+                {
+                    items = await PluginScanner.ScanAsync(plugin, progress, currentToken);
+                }
+                catch (ArgumentException ex) when (total > 1)
+                {
+                    AppLogger.Log(string.Format(LanguageService.Instance["Scan_BatchSkippedWarning"], plugin, ex.Message));
+                    continue;
+                }
+
+                foreach (var item in items)
+                {
+                    string normalizedPath = item.Path.TrimEnd('/');
+                    if (!seenPaths.Add(normalizedPath)) continue;
+
+                    item.PropertyChanged += OnFoundItemPropertyChanged;
+                    FoundItems.Add(item);
+                }
             }
 
-            HasResults = FoundItems.Count > 0;
-            Phase      = AppPhase.Results;
+            HasResults  = FoundItems.Count > 0;
+            AllSelected = FoundItems.Count > 0 && FoundItems.All(i => i.IsSelected);
+            Phase       = AppPhase.Results;
             RecalcSelectedSize();
             RecalcTotalSize();
+            OnPropertyChanged(nameof(BackupSizeInfo));
         }
         catch (ArgumentException ex)
         {
             if (_cts != null && _cts.Token == currentToken)
             {
                 Phase = AppPhase.Search;
-                ScanStatus = $"⚠ Błąd zapytania: {ex.Message}";
+                ScanStatus = $"{LanguageService.Instance["Scan_QueryError"]} {ex.Message}";
+                AppLogger.Log(ScanStatus);
             }
         }
         catch (OperationCanceledException)
@@ -299,9 +422,16 @@ public partial class MainViewModel : ViewModelBase, IDisposable
             {
                 Phase = AppPhase.Search;
                 ScanStatus = $"⚠ Błąd krytyczny: {ex.Message}";
-                AppLogs.Insert(0, $"[{DateTime.Now:HH:mm:ss}] [StartScanAsync] {ex}");
+                AppLogs.Insert(0, $"[{DateTime.Now:HH:mm:ss}] [ScanPluginsAsync] {ex}");
             }
         }
+    }
+
+    private static string FormatPluginsDisplayName(IReadOnlyList<string> plugins)
+    {
+        if (plugins.Count == 1) return plugins[0];
+        if (plugins.Count <= 3) return string.Join(", ", plugins);
+        return $"{plugins[0]}, {plugins[1]} (+{plugins.Count - 2})";
     }
 
     // ═════════════════════════════════════════════════════════════════════════
@@ -511,6 +641,12 @@ public partial class MainViewModel : ViewModelBase, IDisposable
                 DeleteStatus = result.Errors == 0
                     ? $"✓ Usunięto {result.Deleted} element(ów) pomyślnie."
                     : $"Usunięto {result.Deleted}, błędów: {result.Errors}.";
+
+                if (result.Deleted > 0)
+                {
+                    ClearLocalSelection();
+                    _ = LoadLocalPluginsAsync();
+                }
             }
         }
         catch (OperationCanceledException)
@@ -671,6 +807,11 @@ public partial class MainViewModel : ViewModelBase, IDisposable
             if (_cts != null && _cts.Token == currentToken)
             {
                 Phase         = AppPhase.RestoreDone;
+
+                if (result.Restored > 0)
+                {
+                    _ = LoadLocalPluginsAsync();
+                }
             }
         }
         catch (OperationCanceledException)
@@ -702,6 +843,8 @@ public partial class MainViewModel : ViewModelBase, IDisposable
         SearchText         = string.Empty;
         SelectedPlugin     = null;
         ShowSuggestions    = false;
+        LocalPluginFilter  = string.Empty;
+        ClearLocalSelection();
         DetachFoundItemHandlers();
         FoundItems.Clear();
         AppLogs.Clear();
